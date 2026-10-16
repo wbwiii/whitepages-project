@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+
+# Secrets / local config
+.env
+
+# Input and output data (may contain personal information)
+data/*
+!data/.gitkeep
+*.log
+
+# Browser session state (cookies)
+.auth/
