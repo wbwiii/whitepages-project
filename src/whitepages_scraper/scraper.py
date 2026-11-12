@@ -1,14 +1,37 @@
-"""Whitepages lookup.
+"""Whitepages lookup via the Whitepages Pro API (Person Search v2).
 
-Placeholder until we know how login and the address search page work. The rest of
-the pipeline only depends on the `ResidentSource` interface, so the real
-implementation (browser automation, HTTP, or an official API) can drop in here.
+Docs: https://api.whitepages.com/docs/documentation/person-search/search-by-address
+Schema: https://api.whitepages.com/openapi.json
+
+The rest of the pipeline depends only on the `ResidentSource` interface; response
+parsing lives in `whitepages_mapping.py`.
+
+Billing: every 200 is billed (including an empty result), and so is every extra
+page. 400/403/429/5xx are not billed.
 """
 
-from typing import Protocol
+import email.utils
+import logging
+import time
+from collections.abc import Callable
+from typing import Any, Protocol
 
+import httpx
+
+from . import whitepages_mapping as mapping
 from .config import Settings
 from .models import Address, Resident
+
+log = logging.getLogger(__name__)
+
+ADDRESS_SEARCH_PATH = "/v2/person/"
+AUTH_HEADER = "X-Api-Key"
+PAGE_SIZE = 15  # API maximum
+API_MAX_PAGE = 10  # pages beyond 10 aren't served
+
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+MAX_ATTEMPTS = 4
+MAX_RETRY_WAIT_SECONDS = 120.0
 
 
 class ResidentSource(Protocol):
@@ -19,17 +42,163 @@ class ResidentSource(Protocol):
     def close(self) -> None: ...
 
 
-class WhitepagesScraper:
-    def __init__(self, settings: Settings):
+class WhitepagesApiError(RuntimeError):
+    pass
+
+
+class WhitepagesFatalError(WhitepagesApiError):
+    """An error that will hit every remaining address too, so the run should stop."""
+
+
+class WhitepagesAuthError(WhitepagesFatalError):
+    """Missing, invalid or unauthorized API key (403)."""
+
+
+class WhitepagesQuotaError(WhitepagesFatalError):
+    """Monthly plan or trial allowance used up (a 429 that retrying won't clear)."""
+
+
+class WhitepagesApiClient:
+    def __init__(
+        self,
+        settings: Settings,
+        transport: httpx.BaseTransport | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ):
         self.settings = settings
+        self._sleep = sleep
+        self._http = httpx.Client(
+            base_url=settings.whitepages_api_base_url,
+            headers={"Accept": "application/json", AUTH_HEADER: settings.whitepages_api_key},
+            timeout=30.0,
+            transport=transport,
+        )
 
     def login(self) -> None:
-        if not (self.settings.whitepages_username and self.settings.whitepages_password):
-            raise RuntimeError("WHITEPAGES_USERNAME / WHITEPAGES_PASSWORD are not set in .env")
-        raise NotImplementedError("Whitepages login not implemented yet")
+        """API keys need no login step; just fail early if the key is missing."""
+        if not self.settings.whitepages_api_key:
+            raise RuntimeError("WHITEPAGES_API_KEY is not set in .env")
 
     def lookup(self, address: Address) -> list[Resident]:
-        raise NotImplementedError("Whitepages address lookup not implemented yet")
+        """Return everyone the API associates with this address, across all pages."""
+        # Keyed on the full name, the same identity the database upserts on, so a
+        # record with no provider ID is kept rather than dropped.
+        residents: dict[tuple, Resident] = {}
+        max_pages = max(1, min(self.settings.whitepages_max_pages, API_MAX_PAGE))
+        for page in range(1, max_pages + 1):
+            response = self._get(ADDRESS_SEARCH_PATH, self._address_params(address, page))
+            records = mapping.extract_records(response)
+            for record in records:
+                resident = mapping.to_resident(record)
+                if resident is None:
+                    log.debug("Skipping record without a usable name: %s", mapping.provider_id(record))
+                    continue
+                residents.setdefault(_name_key(resident), resident)
+
+            more = mapping.has_more_pages(response)
+            if more is False or (more is None and len(records) < PAGE_SIZE):
+                break
+        else:
+            log.warning("Stopped after %d pages for %s; there may be more results.",
+                        max_pages, address.one_line())
+        return list(residents.values())
 
     def close(self) -> None:
-        pass
+        self._http.close()
+
+    @staticmethod
+    def _address_params(address: Address, page: int) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "street": f"{address.address1} {address.address2}".strip(),
+            "city": address.city,
+            "state_code": address.state,
+            "page": page,
+            "page_size": PAGE_SIZE,
+        }
+        if address.zip_code:
+            params["zipcode"] = address.zip_code
+        return params
+
+    def _get(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                response = self._http.get(path, params=params)
+            except httpx.TransportError as e:
+                if attempt == MAX_ATTEMPTS:
+                    raise WhitepagesApiError(f"Network error calling Whitepages: {e}") from e
+                wait = _backoff(attempt)
+                log.warning("Network error (%s); retrying in %.0fs", e, wait)
+                self._sleep(wait)
+                continue
+
+            if response.status_code == 429:
+                _raise_if_quota_exhausted(response)
+
+            if response.status_code in RETRY_STATUSES and attempt < MAX_ATTEMPTS:
+                wait = _retry_after(response) or _backoff(attempt)
+                log.warning("Whitepages returned %d; retrying in %.0fs", response.status_code, wait)
+                self._sleep(wait)
+                continue
+
+            # Search normally returns 200 with empty results; treat a 404 the same way.
+            if response.status_code == 404:
+                return {}
+            if response.status_code in (401, 403):
+                raise WhitepagesAuthError(
+                    f"Whitepages rejected the API key ({response.status_code}). Check WHITEPAGES_API_KEY.")
+            if response.is_error:
+                raise WhitepagesApiError(
+                    f"Whitepages returned {response.status_code}: {response.text[:300]}")
+            try:
+                data = response.json()
+            except ValueError as e:
+                raise WhitepagesApiError("Whitepages returned a non-JSON response") from e
+            return data if isinstance(data, (dict, list)) else {}
+
+        raise WhitepagesApiError("Whitepages request failed after retries")  # unreachable in practice
+
+
+def _raise_if_quota_exhausted(response: httpx.Response) -> None:
+    """Three different 429s exist; two mean the allowance is spent and won't clear on retry.
+
+    - {"message": "Too Many Requests"}         -> per-second throttle, retry
+    - {"message": "Limit Exceeded"}            -> gateway/trial quota spent
+    - {"error": "usage_cap_exceeded", ...}     -> plan allowance spent (has reset_at)
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return
+    if not isinstance(body, dict):
+        return
+    if body.get("error") == "usage_cap_exceeded":
+        raise WhitepagesQuotaError(
+            f"Whitepages query allowance used up ({body.get('used')}/{body.get('limit')}); "
+            f"resets at {body.get('reset_at')}. Upgrade: {body.get('upgrade_url')}")
+    if body.get("message") == "Limit Exceeded":
+        raise WhitepagesQuotaError(
+            "Whitepages quota exceeded (Limit Exceeded). For a trial key, the allowance does not refill.")
+
+
+def _name_key(r: Resident) -> tuple:
+    return tuple((v or "").lower() for v in (r.first_name, r.middle_name, r.last_name, r.suffix))
+
+
+def _backoff(attempt: int) -> float:
+    return min(2.0 ** attempt, MAX_RETRY_WAIT_SECONDS)
+
+
+def _retry_after(response: httpx.Response) -> float | None:
+    """Parse Retry-After as either seconds or an HTTP date."""
+    value = response.headers.get("Retry-After")
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            when = email.utils.parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        seconds = when.timestamp() - time.time()
+    return max(0.0, min(seconds, MAX_RETRY_WAIT_SECONDS))

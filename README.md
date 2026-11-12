@@ -1,10 +1,18 @@
 # whitepages-scraper
 
-Reads a CSV or Excel file of addresses, looks up the residents at each address on
-Whitepages, and stores them in Postgres.
+Reads a CSV or Excel file of addresses, looks up the residents at each address with
+the Whitepages API, and stores them in Postgres.
 
-> Status: input parsing, database layer, and CLI are in place. The Whitepages
-> login/lookup in `src/whitepages_scraper/scraper.py` is still a stub.
+Lookups use Whitepages Person Search v2 (`GET /v2/person/` with `street`, `city`,
+`state_code`, `zipcode`); see the [API docs](https://api.whitepages.com/docs/documentation/person-search/search-by-address).
+Every page of results is a billed query (up to 15 people per page, at most 10 pages per
+address, capped by `WHITEPAGES_MAX_PAGES`), and so is a search that finds nobody. A run stops
+on a bad API key or when the plan's query allowance is used up.
+
+Mapping notes: the API returns one full-name string, which is split into first / middle /
+last / suffix; it returns no sex/gender, so `sex` stays empty; `mobile` phones go to
+`cell_phone`, `landline` to `home_phone`, `tollfree` to `business_phone`, and `voip` /
+`unknown` fill whichever of home/cell is still empty. Deceased people are skipped.
 
 ## Setup (Windows / PowerShell)
 
@@ -12,7 +20,7 @@ Whitepages, and stores them in Postgres.
 python -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
-copy .env.example .env   # then fill in DATABASE_URL and Whitepages credentials
+copy .env.example .env   # then fill in DATABASE_URL and WHITEPAGES_API_KEY
 wp-scrape init-db        # creates tables from sql/schema.sql
 ```
 

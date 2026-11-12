@@ -13,7 +13,7 @@ import time
 from . import db
 from .config import load_settings
 from .input_reader import InputFileError, read_addresses
-from .scraper import WhitepagesScraper
+from .scraper import WhitepagesApiClient, WhitepagesFatalError
 
 log = logging.getLogger("whitepages_scraper")
 
@@ -45,7 +45,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 0
 
     settings = load_settings()
-    scraper = WhitepagesScraper(settings)
+    scraper = WhitepagesApiClient(settings)
     with db.connect(settings.database_url) as conn:
         run_id = db.start_run(conn, str(args.input), len(unique))
         try:
@@ -53,7 +53,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             for i, address in enumerate(unique, start=1):
                 try:
                     residents = scraper.lookup(address)
-                except NotImplementedError:
+                except WhitepagesFatalError:
                     raise
                 except Exception:
                     log.exception("Lookup failed for row %s: %s", address.source_row, address.one_line())
