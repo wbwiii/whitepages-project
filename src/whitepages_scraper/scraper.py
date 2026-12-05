@@ -86,7 +86,7 @@ class WhitepagesApiClient:
         residents: dict[tuple, Resident] = {}
         max_pages = max(1, min(self.settings.whitepages_max_pages, API_MAX_PAGE))
         for page in range(1, max_pages + 1):
-            response = self._get(ADDRESS_SEARCH_PATH, self._address_params(address, page))
+            response = self.search_page(address, page)
             records = mapping.extract_records(response)
             for record in records:
                 resident = mapping.to_resident(record)
@@ -102,6 +102,10 @@ class WhitepagesApiClient:
             log.warning("Stopped after %d pages for %s; there may be more results.",
                         max_pages, address.one_line())
         return list(residents.values())
+
+    def search_page(self, address: Address, page: int = 1) -> dict[str, Any] | list[Any]:
+        """Raw JSON for one page of an address search (one billed query)."""
+        return self._get(ADDRESS_SEARCH_PATH, self._address_params(address, page))
 
     def close(self) -> None:
         self._http.close()
