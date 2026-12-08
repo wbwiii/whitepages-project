@@ -24,13 +24,35 @@ copy .env.example .env   # then fill in DATABASE_URL and WHITEPAGES_API_KEY
 wp-scrape init-db        # creates tables from sql/schema.sql
 ```
 
+## Desktop window
+
+```powershell
+wp-scrape-ui        # or: wp-scrape ui
+```
+
+- **Single run**: type one address and press Look up. The residents are shown, and you're
+  asked whether to save them. Nothing is written to the database unless you click
+  *Save to database*.
+- **Use CSV**: click *Browse...*, pick a `.csv` or `.xlsx`, then *Run all*. Each address is
+  saved as it finishes; *Stop* ends the run after the current address (finished ones stay
+  saved). *Only the first N* is handy for a cheap test run.
+
+The window and the commands below share the same lookup/save code, so either works.
+
 ## Usage
 
 ```powershell
 wp-scrape run data\addresses.xlsx --dry-run    # parse the file only, no scraping/DB
 wp-scrape run data\addresses.xlsx --limit 5    # try a few addresses
 wp-scrape run data\addresses.xlsx
+
+wp-scrape lookup                               # single address: prompts for street, unit, city, state, zip
+wp-scrape lookup --street "123 Main St" --city Springfield --state IL --zip 62701
 ```
+
+`lookup` does the same thing as `run` for one address you type in: it fetches all result
+pages, saves the residents to `residents`, logs a `scrape_runs` row (`input_file` is
+`manual: <address>`), and prints who it found.
 
 ## Input file
 
