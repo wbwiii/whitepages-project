@@ -5,9 +5,10 @@ Nothing here prints or prompts; callers get progress through callbacks.
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from pathlib import Path
 
-from . import db
+from . import db, excel
 from .config import Settings
 from .models import Address, Resident
 from .scraper import WhitepagesApiClient, WhitepagesFatalError
@@ -30,6 +31,27 @@ def lookup_address(settings: Settings, address: Address) -> list[Resident]:
         return client.lookup(address)
     finally:
         client.close()
+
+
+def list_tables(settings: Settings) -> list[tuple[str, int]]:
+    """(table name, row count) for each table in the database."""
+    with db.connect(settings.database_url) as conn:
+        return db.list_tables(conn)
+
+
+def export_tables(settings: Settings, tables: Sequence[str], path: str | Path) -> dict[str, int]:
+    """Save the chosen database tables to one Excel file, one sheet per table.
+    Returns the number of rows written for each table."""
+    if not tables:
+        raise ValueError("Choose at least one table to export.")
+    sheets, counts = [], {}
+    with db.connect(settings.database_url) as conn:
+        for table in tables:
+            headers, rows = db.fetch_table(conn, table)
+            sheets.append((table, headers, rows))
+            counts[table] = len(rows)
+    excel.write_workbook(path, sheets)
+    return counts
 
 
 def save_lookup(settings: Settings, address: Address, residents: list[Resident],

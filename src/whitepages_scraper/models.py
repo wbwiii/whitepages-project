@@ -39,3 +39,18 @@ class Resident:
     business_phone: str | None = None
     age: int | None = None
     sex: str | None = None
+
+
+class LookupResult(list):
+    """The residents found at one address (a plain list), plus how many people the API
+    returned who live at a different address and were left out."""
+
+    def __init__(self, residents=(), skipped_elsewhere: int = 0):
+        super().__init__(residents)
+        self.skipped_elsewhere = skipped_elsewhere
+
+
+def skipped_note(residents: list) -> str:
+    """" (N at other addresses left out)" when a lookup dropped anyone, else ""."""
+    n = getattr(residents, "skipped_elsewhere", 0)
+    return f" ({n} at other addresses left out)" if n else ""

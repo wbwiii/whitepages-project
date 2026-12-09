@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import psycopg
+from psycopg import sql
 
 from .models import Address, Resident
 
@@ -78,3 +79,26 @@ def save_results(conn: psycopg.Connection, run_id: int, address: Address, reside
             """,
             (len(residents), run_id),
         )
+
+
+def list_tables(conn: psycopg.Connection) -> list[tuple[str, int]]:
+    """(table name, row count) for every ordinary table in the public schema."""
+    names = [row[0] for row in conn.execute(
+        "SELECT table_name FROM information_schema.tables "
+        "WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY table_name"
+    ).fetchall()]
+    return [(name, conn.execute(sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(name))).fetchone()[0])
+            for name in names]
+
+
+def fetch_table(conn: psycopg.Connection, table: str) -> tuple[list[str], list[tuple]]:
+    """(column names, rows) of a whole table, in id order when it has an id column."""
+    if table not in {name for name, _ in list_tables(conn)}:
+        raise ValueError(f"No table named {table!r} in the database.")
+    cur = conn.execute(sql.SQL("SELECT * FROM {}").format(sql.Identifier(table)))
+    headers = [col.name for col in cur.description]
+    rows = cur.fetchall()
+    if "id" in headers:
+        i = headers.index("id")
+        rows.sort(key=lambda r: (r[i] is None, r[i]))
+    return headers, rows

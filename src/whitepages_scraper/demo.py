@@ -1,16 +1,19 @@
 """Fake backend for trying the desktop window: `wp-scrape-ui --demo`.
 
 Same function signatures as `pipeline`, but no API calls (nothing billed) and no
-database writes. Results are made-up people, stable for a given address, with
+database access. Exporting tables writes a real .xlsx file, filled with fake rows. Results are made-up people, stable for a given address, with
 short delays so the window behaves like a real run.
 """
 
 import random
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from datetime import datetime, timedelta
+from pathlib import Path
 
+from . import excel
 from .config import Settings
-from .models import Address, Resident
+from .models import Address, LookupResult, Resident
 from .pipeline import Cancelled, ProgressCallback
 
 SETTINGS = Settings(database_url="", whitepages_api_key="demo", whitepages_api_base_url="",
@@ -48,7 +51,44 @@ def run_batch(settings: Settings, label: str, addresses: list[Address],
     return results
 
 
-def _fake_residents(address: Address) -> list[Resident]:
+DEMO_STREETS = ["100 Example St", "22 Sample Ave", "7 Demo Rd", "450 Placeholder Ln", "9 Mock Ct"]
+
+
+def _demo_tables() -> dict[str, tuple[list[str], list[tuple]]]:
+    now = datetime.now().replace(microsecond=0)
+    resident_cols = ["id", "first_name", "middle_name", "last_name", "suffix", "address1", "address2",
+                     "city", "state", "zip_code", "home_phone", "cell_phone", "business_phone", "age", "sex",
+                     "created_at", "updated_at"]
+    residents = []
+    for street in DEMO_STREETS:
+        address = Address(address1=street, city="Springfield", state="IL", zip_code="62701")
+        for r in _fake_residents(address):
+            residents.append((len(residents) + 1, r.first_name, r.middle_name, r.last_name, r.suffix,
+                              street, None, "Springfield", "IL", "62701", r.home_phone, r.cell_phone,
+                              r.business_phone, r.age, None, now, now))
+    run_cols = ["id", "input_file", "started_at", "finished_at", "status", "addresses_total",
+                "addresses_done", "residents_found", "error"]
+    runs = [(1, "demo_addresses.csv", now - timedelta(days=1), now - timedelta(days=1, minutes=-3),
+             "succeeded", 5, 5, len(residents), None),
+            (2, "manual: 7 Demo Rd, Springfield, IL 62701", now, now, "succeeded", 1, 1, 2, None)]
+    return {"residents": (resident_cols, residents), "scrape_runs": (run_cols, runs)}
+
+
+def list_tables(settings: Settings) -> list[tuple[str, int]]:
+    time.sleep(0.5)
+    return [(name, len(rows)) for name, (_cols, rows) in _demo_tables().items()]
+
+
+def export_tables(settings: Settings, tables: Sequence[str], path: str | Path) -> dict[str, int]:
+    if not tables:
+        raise ValueError("Choose at least one table to export.")
+    time.sleep(0.5)
+    data = _demo_tables()
+    excel.write_workbook(path, [(t, *data[t]) for t in tables])
+    return {t: len(data[t][1]) for t in tables}
+
+
+def _fake_residents(address: Address) -> LookupResult:
     rng = random.Random(address.key)  # same address -> same fake people
     last = rng.choice(LAST)
     people = []
@@ -62,4 +102,5 @@ def _fake_residents(address: Address) -> list[Resident]:
             home_phone=phone() if rng.random() < 0.5 else None,
             business_phone=phone() if rng.random() < 0.15 else None,
         ))
-    return people
+    # Like the real API, sometimes neighbours come back too and are left out.
+    return LookupResult(people, skipped_elsewhere=rng.choice([0, 0, 0, 1, 3]))

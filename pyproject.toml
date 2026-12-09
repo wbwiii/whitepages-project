@@ -26,6 +26,9 @@ wp-scrape-ui = "whitepages_scraper.gui:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+whitepages_scraper = ["assets/*.ico"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

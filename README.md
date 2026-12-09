@@ -14,6 +14,11 @@ last / suffix; it returns no sex/gender, so `sex` stays empty; `mobile` phones g
 `cell_phone`, `landline` to `home_phone`, `tollfree` to `business_phone`, and `voip` /
 `unknown` fill whichever of home/cell is still empty. Deceased people are skipped.
 
+Only people at the searched house: searches are sent with `strict_match=true` so the API
+doesn't widen a no-match search to nearby addresses, and anyone whose current address has a
+different house number or street name is dropped. People with no current address listed are
+kept, because they can't be checked. `wp-scrape probe` shows which results were dropped and why.
+
 ## Setup (Windows / PowerShell)
 
 ```powershell
@@ -31,7 +36,17 @@ wp-scrape-ui        # or: wp-scrape ui
 wp-scrape-ui --demo # try it with fake data: no API calls, no database, no .env needed
 ```
 
+**Start menu and desktop icon:** after setup, run this once on each computer. It adds a
+"Whitepages Lookup" shortcut to the Start menu and the desktop for the current user, with no
+admin rights needed. Add `-NoDesktop` for the Start menu only, or `-Remove` to delete the
+shortcuts. Run it again if the project folder moves.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install-shortcuts.ps1
+```
+
 In demo mode, `examples\sample_addresses.csv` is a ready-made file for the *Use CSV* tab.
+For a step-by-step guide aimed at people using the window, see [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
 - **Single run**: type one address and press Look up. The residents are shown, and you're
   asked whether to save them. Nothing is written to the database unless you click
@@ -39,6 +54,12 @@ In demo mode, `examples\sample_addresses.csv` is a ready-made file for the *Use 
 - **Use CSV**: click *Browse...*, pick a `.csv` or `.xlsx`, then *Run all*. Each address is
   saved as it finishes; *Stop* ends the run after the current address (finished ones stay
   saved). *Only the first N* is handy for a cheap test run.
+- **Save as Excel...** (on both tabs, once there are results) saves what was just looked up to
+  an `.xlsx` file you choose: one row per person, with the searched address in front. Addresses
+  where nobody was found, or the lookup failed, still get a row with a note. This works
+  whether or not you saved to the database.
+- **Export from database**: press *Load tables*, select one or more tables (`residents` is
+  pre-selected), then *Export to Excel...*. Each table becomes its own sheet.
 
 The window and the commands below share the same lookup/save code, so either works.
 
@@ -51,6 +72,13 @@ wp-scrape run data\addresses.xlsx
 
 wp-scrape lookup                               # single address: prompts for street, unit, city, state, zip
 wp-scrape lookup --street "123 Main St" --city Springfield --state IL --zip 62701
+
+wp-scrape run data\addresses.xlsx --excel results.xlsx  # also save the results to Excel
+wp-scrape lookup --excel one.xlsx                        # same for a single address
+
+wp-scrape export --list                                  # tables in the database, with row counts
+wp-scrape export residents.xlsx                          # save the residents table to Excel
+wp-scrape export everything.xlsx --table residents --table scrape_runs
 ```
 
 `lookup` does the same thing as `run` for one address you type in: it fetches all result

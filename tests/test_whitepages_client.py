@@ -16,7 +16,7 @@ from whitepages_scraper.scraper import (
     WhitepagesAuthError,
     WhitepagesQuotaError,
 )
-from whitepages_scraper.whitepages_mapping import split_name, to_resident
+from whitepages_scraper.whitepages_mapping import lives_at, split_name, to_resident
 
 ADDRESS = Address(address1="123 Main St", address2="Apt 4", city="Springfield", state="IL", zip_code="62701")
 
@@ -62,7 +62,8 @@ def test_lookup_sends_documented_request_and_maps_people():
     assert seen["path"] == "/v2/person/"
     assert seen["key"] == "test-key"
     assert seen["params"] == {"street": "123 Main St Apt 4", "city": "Springfield", "state_code": "IL",
-                              "zipcode": "62701", "page": "1", "page_size": "15"}
+                              "zipcode": "62701", "strict_match": "true",
+                              "page": "1", "page_size": "15"}
     assert (jane.first_name, jane.middle_name, jane.last_name, jane.age) == ("Jane", "Q", "Doe", 42)
     assert (jane.cell_phone, jane.home_phone, jane.business_phone) == ("(217) 555-0100", "(217) 555-0101", None)
     assert jane.sex is None
@@ -184,3 +185,43 @@ def test_voip_and_unknown_phones_fill_empty_slots_and_tollfree_is_business():
         {"number": "555-0003", "type": "unknown"},  # duplicate of mobile, ignored
     ]))
     assert (r.cell_phone, r.business_phone, r.home_phone) == ("555-0003", "555-0002", "555-0001")
+
+
+def at(street):
+    return {"current_addresses": [{"id": "A1", "address": f"{street}, Springfield, IL 62701"}]}
+
+
+def test_drops_people_living_at_other_house_numbers():
+    def handler(request):
+        return httpx.Response(200, json=page([
+            person("Jane Doe", "P1", **at("123 Main Street Apt 4")),
+            person("Next Door", "P2", **at("125 Main St")),
+            person("Other Street", "P3", **at("123 Oak St")),
+            person("No Address Known", "P4"),
+        ]))
+
+    names = [r.first_name for r in make_client(handler).lookup(ADDRESS)]
+    assert names == ["Jane", "No"]
+
+
+def test_stops_paging_when_a_page_has_nobody_at_the_address():
+    requested = []
+
+    def handler(request):
+        requested.append(request.url.params["page"])
+        return httpx.Response(200, json=page([person(f"P{i} Doe", f"P{i}", **at("999 Main St"))
+                                              for i in range(PAGE_SIZE)], result_count=150))
+
+    assert make_client(handler).lookup(ADDRESS) == []
+    assert requested == ["1"]
+
+
+@pytest.mark.parametrize("searched, lives, expected", [
+    ("123 Main St", "123 MAIN STREET", True),
+    ("123 N Main St", "123 Main St", True),
+    ("123 Main St", "1234 Main St", False),
+    ("123 Main St", "123 Elm St", False),
+    ("PO Box 5", "9 Main St", True),  # no house number to compare against
+])
+def test_lives_at(searched, lives, expected):
+    assert lives_at(at(lives), searched) is expected

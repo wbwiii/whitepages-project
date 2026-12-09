@@ -6,6 +6,10 @@
     wp-scrape lookup                      (prompts for the address)
     wp-scrape lookup --street "123 Main St" --city Seattle --state WA --zip 98101
     wp-scrape probe --street "123 Main St" --city Seattle --state WA --zip 98101
+    wp-scrape run data/addresses.csv --excel results.xlsx   (also save the results to Excel)
+    wp-scrape export residents.xlsx                         (save a database table to Excel)
+    wp-scrape export all.xlsx --table residents --table scrape_runs
+    wp-scrape export --list
 """
 
 import argparse
@@ -15,11 +19,11 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from . import db, pipeline
+from . import db, excel, pipeline
 from . import whitepages_mapping as mapping
 from .config import load_settings
 from .input_reader import InputFileError, read_addresses
-from .models import Address
+from .models import Address, skipped_note
 from .scraper import WhitepagesApiClient
 
 log = logging.getLogger("whitepages_scraper")
@@ -51,6 +55,9 @@ def cmd_probe(args: argparse.Namespace) -> int:
         r = mapping.to_resident(record)
         if r is None:
             print(f"  - SKIPPED {record.get('name')!r} (deceased={record.get('is_dead')})")
+            continue
+        if not mapping.lives_at(record, address.address1):
+            print(f"  - SKIPPED {pipeline.full_name(r)}: lives at {mapping.record_addresses(record)}")
             continue
         print(f"  - {pipeline.full_name(r)} | age {r.age} | home {r.home_phone} | cell {r.cell_phone} "
               f"| business {r.business_phone} | match {record.get('match_score')} by {record.get('matched_by')}")
@@ -90,7 +97,15 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"row {a.source_row}: {a.one_line()}")
         return 0
 
-    pipeline.run_batch(load_settings(), str(args.input), unique)
+    results: list = []
+    try:
+        pipeline.run_batch(load_settings(), str(args.input), unique,
+                           on_progress=lambda _d, _t, address, residents, error:
+                           results.append((address, list(residents), error)))
+    finally:
+        # Even a run that stopped early (quota, Ctrl+C) writes what it got.
+        if args.excel and results:
+            print(f"Saved results to {excel.save_lookups(args.excel, results)}")
     return 0
 
 
@@ -104,9 +119,35 @@ def cmd_lookup(args: argparse.Namespace) -> int:
 
     (residents,) = pipeline.run_batch(load_settings(), f"manual: {address.one_line()}", [address])
 
-    print(f"\n{address.one_line()}: {len(residents)} resident(s) saved")
+    print(f"\n{address.one_line()}: {len(residents)} resident(s) saved{skipped_note(residents)}")
     for r in residents:
         print(f"  - {pipeline.full_name(r)} | age {r.age} | home {r.home_phone} | cell {r.cell_phone} | business {r.business_phone}")
+    if args.excel:
+        print(f"Saved to {excel.save_lookups(args.excel, [(address, residents, None)])}")
+    return 0
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    """Save database tables to an Excel file (one sheet per table)."""
+    settings = load_settings()
+    tables = pipeline.list_tables(settings)
+    if args.list or not args.output:
+        if not args.list:
+            print("Give a file name to export to, e.g.  wp-scrape export residents.xlsx")
+            print()
+        print("Tables in the database:")
+        for name, count in tables:
+            print(f"  {name}  ({count} rows)")
+        return 0 if args.list else 2
+    names = args.table or ["residents"]
+    unknown = sorted(set(names) - {name for name, _ in tables})
+    if unknown:
+        log.error("No such table: %s. Available: %s", ", ".join(unknown), ", ".join(n for n, _ in tables))
+        return 2
+    counts = pipeline.export_tables(settings, names, args.output)
+    for name, count in counts.items():
+        print(f"  {name}: {count} rows")
+    print(f"Saved to {excel.excel_path(args.output)}")
     return 0
 
 
@@ -149,6 +190,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("input", help="Path to a .csv or .xlsx file")
     p_run.add_argument("--dry-run", action="store_true", help="Only parse the file and print addresses")
     p_run.add_argument("--limit", type=int, help="Process at most N addresses (handy for testing)")
+    p_run.add_argument("--excel", metavar="FILE", help="Also save the results to this Excel file")
     p_run.set_defaults(func=cmd_run)
 
     p_lookup = sub.add_parser("lookup", help="Look up one address you type in, save the residents to the "
@@ -158,7 +200,15 @@ def main(argv: list[str] | None = None) -> int:
     p_lookup.add_argument("--city")
     p_lookup.add_argument("--state", help="Two-letter state code")
     p_lookup.add_argument("--zip")
+    p_lookup.add_argument("--excel", metavar="FILE", help="Also save the results to this Excel file")
     p_lookup.set_defaults(func=cmd_lookup)
+
+    p_export = sub.add_parser("export", help="Save database tables to an Excel file (one sheet per table)")
+    p_export.add_argument("output", nargs="?", help="Excel file to write, e.g. residents.xlsx")
+    p_export.add_argument("--table", action="append",
+                          help="Table to export (repeat for several; default: residents)")
+    p_export.add_argument("--list", action="store_true", help="Only list the tables and their row counts")
+    p_export.set_defaults(func=cmd_export)
 
     p_probe = sub.add_parser("probe", help="Look up one address (one billed query), print results, "
                                            "save raw JSON to data/probes/. No database needed.")

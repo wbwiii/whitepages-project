@@ -11,6 +11,7 @@ Each result has `id`, `name` (one full-name string), `is_dead`, `age`, and
 ignored, as the docs recommend, so additive API changes won't break parsing.
 """
 
+import re
 from typing import Any
 
 from .models import Resident
@@ -51,6 +52,53 @@ def provider_id(record: dict[str, Any]) -> str | None:
     """The Whitepages person ID (e.g. "P1234567890"); null for rare unresolved records."""
     value = record.get("id")
     return str(value) if value else None
+
+
+DIRECTIONALS = {"N", "S", "E", "W", "NE", "NW", "SE", "SW",
+                "NORTH", "SOUTH", "EAST", "WEST", "NORTHEAST", "NORTHWEST", "SOUTHEAST", "SOUTHWEST"}
+
+
+def street_signature(street: str) -> tuple[str, str] | None:
+    """(house number, first word of the street name) for "123 N Main St" -> ("123", "MAIN").
+
+    Street-type words (St/Street, Ave/Avenue) are ignored because the API and the
+    input file often spell them differently. Returns None without a house number.
+    """
+    words = re.sub(r"[^\w\s-]", " ", street.upper()).split()
+    if not words or not words[0][0].isdigit():
+        return None
+    number = words[0]
+    rest = [w for w in words[1:] if w not in DIRECTIONALS]
+    return number, (rest[0] if rest else "")
+
+
+def record_addresses(record: dict[str, Any]) -> list[str]:
+    """The street line ("123 Main St") of each current address on a person record."""
+    lines = []
+    for entry in record.get("current_addresses") or []:
+        text = entry.get("address") if isinstance(entry, dict) else entry
+        if isinstance(text, str) and text.strip():
+            lines.append(text.split(",")[0].strip())
+    return lines
+
+
+def lives_at(record: dict[str, Any], street: str) -> bool:
+    """True if one of the person's current addresses has the searched house number and street.
+
+    Person search widens the search when nobody matches exactly, so it can return
+    neighbours on the same street. A record with no current address can't be
+    checked and is kept.
+    """
+    wanted = street_signature(street)
+    lines = record_addresses(record)
+    if wanted is None or not lines:
+        return True
+    number, name = wanted
+    for line in lines:
+        got = street_signature(line)
+        if got and got[0] == number and (not name or not got[1] or got[1] == name):
+            return True
+    return False
 
 
 def to_resident(record: dict[str, Any]) -> Resident | None:

@@ -20,7 +20,7 @@ import httpx
 
 from . import whitepages_mapping as mapping
 from .config import Settings
-from .models import Address, Resident
+from .models import Address, LookupResult, Resident
 
 log = logging.getLogger(__name__)
 
@@ -79,16 +79,23 @@ class WhitepagesApiClient:
         if not self.settings.whitepages_api_key:
             raise RuntimeError("WHITEPAGES_API_KEY is not set in .env")
 
-    def lookup(self, address: Address) -> list[Resident]:
-        """Return everyone the API associates with this address, across all pages."""
+    def lookup(self, address: Address) -> LookupResult:
+        """Return everyone living at this address, across all pages. People the API
+        returns at other addresses are left out and counted in `skipped_elsewhere`."""
         # Keyed on the full name, the same identity the database upserts on, so a
         # record with no provider ID is kept rather than dropped.
         residents: dict[tuple, Resident] = {}
+        skipped = 0
         max_pages = max(1, min(self.settings.whitepages_max_pages, API_MAX_PAGE))
         for page in range(1, max_pages + 1):
             response = self.search_page(address, page)
             records = mapping.extract_records(response)
-            for record in records:
+            at_address = [r for r in records if mapping.lives_at(r, address.address1)]
+            skipped += len(records) - len(at_address)
+            if len(at_address) < len(records):
+                log.info("Ignored %d result(s) at other addresses for %s",
+                         len(records) - len(at_address), address.one_line())
+            for record in at_address:
                 resident = mapping.to_resident(record)
                 if resident is None:
                     log.debug("Skipping record without a usable name: %s", mapping.provider_id(record))
@@ -98,10 +105,14 @@ class WhitepagesApiClient:
             more = mapping.has_more_pages(response)
             if more is False or (more is None and len(records) < PAGE_SIZE):
                 break
+            if records and not at_address:
+                # Results are ranked by match, so a page with nobody at the address
+                # means later pages won't have anyone either; don't pay for them.
+                break
         else:
             log.warning("Stopped after %d pages for %s; there may be more results.",
                         max_pages, address.one_line())
-        return list(residents.values())
+        return LookupResult(residents.values(), skipped_elsewhere=skipped)
 
     def search_page(self, address: Address, page: int = 1) -> dict[str, Any] | list[Any]:
         """Raw JSON for one page of an address search (one billed query)."""
@@ -116,6 +127,9 @@ class WhitepagesApiClient:
             "street": f"{address.address1} {address.address2}".strip(),
             "city": address.city,
             "state_code": address.state,
+            # Without this, a search that finds nobody at the address is quietly widened
+            # (radius expansion / fuzzy match) and returns people elsewhere on the street.
+            "strict_match": "true",
             "page": page,
             "page_size": PAGE_SIZE,
         }

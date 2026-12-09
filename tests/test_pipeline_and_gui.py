@@ -162,3 +162,113 @@ def test_demo_mode_runs_csv_tab_without_api_or_database(monkeypatch, dialogs):
         assert tab.progress.cget("value") == len(ADDRS)
     finally:
         app.destroy()
+
+
+def test_single_run_tab_shows_only_people_at_the_house_number(monkeypatch, dialogs):
+    """Real API client against a fake server that also returns a neighbour."""
+    tk = pytest.importorskip("tkinter")
+    import httpx
+
+    from whitepages_scraper import gui
+    from whitepages_scraper.scraper import WhitepagesApiClient
+
+    def server(request):
+        def person(name, street):
+            return {"id": None, "name": name, "is_dead": False, "phones": [],
+                    "current_addresses": [{"address": f"{street}, Springfield, IL 62701"}]}
+        return httpx.Response(200, json={
+            "results": [person("Jane Doe", "123 Main St"), person("Ned Neighbour", "125 Main St")],
+            "metadata": {"result_count": 2, "page": 1, "page_size": 15}})
+
+    monkeypatch.setattr(gui.pipeline, "WhitepagesApiClient",
+                        lambda settings: WhitepagesApiClient(settings, transport=httpx.MockTransport(server)))
+    monkeypatch.setattr(gui, "load_settings", lambda: SETTINGS)
+
+    try:
+        app = gui.App()
+    except tk.TclError:
+        pytest.skip("no display available")
+    app.withdraw()
+    try:
+        tab = app.nametowidget(app.winfo_children()[0].tabs()[0])
+        for key, value in {"street": "123 Main St", "city": "Springfield", "state": "IL"}.items():
+            tab.fields[key].set(value)
+        tab._look_up()
+
+        import time
+        end = time.monotonic() + 5
+        while not tab.table.get_children() and time.monotonic() < end:
+            app.update()
+            time.sleep(0.02)
+
+        rows = [tab.table.item(i)["values"][0] for i in tab.table.get_children()]
+        assert rows == ["Jane Doe"]
+        assert "1 at other addresses left out" in tab.status.cget("text")
+        assert dialogs == []
+    finally:
+        app.destroy()
+
+
+def test_demo_window_saves_excel_from_every_tab(monkeypatch, dialogs, tmp_path):
+    """Single run, CSV run and database export each write an .xlsx the user picked."""
+    tk = pytest.importorskip("tkinter")
+    import time
+    import types
+
+    from openpyxl import load_workbook
+
+    from whitepages_scraper import demo, gui
+
+    monkeypatch.setattr(demo, "time", types.SimpleNamespace(sleep=lambda s: None))
+    chosen = []
+    monkeypatch.setattr(gui.filedialog, "asksaveasfilename",
+                        lambda **kw: chosen.append(kw["initialfile"]) or str(tmp_path / f"out{len(chosen)}.xlsx"))
+    try:
+        app = gui.App(demo=True)
+    except tk.TclError:
+        pytest.skip("no display available")
+    app.withdraw()
+
+    def pump(until):
+        end = time.monotonic() + 5
+        while not until() and time.monotonic() < end:
+            app.update()
+            time.sleep(0.02)
+        assert until(), "UI did not reach expected state"
+
+    try:
+        single, csv_tab, export = (app.nametowidget(t) for t in app.winfo_children()[0].tabs())
+
+        # Single run: button is off until there are results, then saves them.
+        assert "disabled" in single.excel_button.state()
+        for key, value in {"street": "123 Main St", "city": "Springfield", "state": "IL"}.items():
+            single.fields[key].set(value)
+        single._look_up()
+        pump(lambda: "disabled" not in single.excel_button.state())
+        single._save_excel()
+        assert chosen[0].startswith("123 Main St ")
+        rows = list(load_workbook(tmp_path / "out1.xlsx").active.iter_rows(values_only=True))
+        assert rows[0][0] == "Address1" and rows[1][0] == "123 Main St"
+        assert "Saved to" in single.status.cget("text")
+
+        # CSV: every address in the run ends up in the file (people, or a note).
+        csv_tab._addresses = ADDRS
+        csv_tab.path_var.set("sample.csv")
+        csv_tab._run()
+        pump(lambda: "disabled" not in csv_tab.excel_button.state())
+        csv_tab._save_excel()
+        rows = list(load_workbook(tmp_path / "out2.xlsx").active.iter_rows(values_only=True))
+        assert {r[0] for r in rows[1:]} == {a.address1 for a in ADDRS}
+
+        # Export tab: load the table list, export the selected tables.
+        assert "disabled" in export.export_button.state()
+        export._load()
+        pump(lambda: export.listbox.size() == 2)
+        assert export._selected() == ["residents"]  # pre-selected
+        export._select_all()
+        export._export()
+        pump(lambda: "Saved" in export.status.cget("text"))
+        assert load_workbook(tmp_path / "out3.xlsx").sheetnames == ["residents", "scrape_runs"]
+        assert dialogs == [], dialogs
+    finally:
+        app.destroy()
