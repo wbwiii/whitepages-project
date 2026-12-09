@@ -1,6 +1,7 @@
 """Desktop window for the resident lookup (Tkinter, ships with Python).
 
     wp-scrape-ui        (or: wp-scrape ui)
+    wp-scrape-ui --demo (fake data: no API calls, no database, no .env needed)
 
 Two tabs:
   Single run - type one address, see who lives there, then choose whether to save.
@@ -10,6 +11,7 @@ All API and database work runs on a background thread so the window stays
 responsive; results are handed back to the Tk thread through a queue.
 """
 
+import argparse
 import ctypes
 import logging
 import queue
@@ -22,7 +24,7 @@ from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 
 from . import pipeline
-from .config import load_settings
+from .config import Settings, load_settings
 from .input_reader import InputFileError, read_addresses
 from .models import Address, Resident
 
@@ -42,10 +44,18 @@ def _enable_sharp_text_on_windows() -> None:
 
 
 class App(tk.Tk):
-    def __init__(self) -> None:
+    def __init__(self, demo: bool = False) -> None:
         _enable_sharp_text_on_windows()
         super().__init__()
-        self.title("Whitepages Resident Lookup")
+        self.demo = demo
+        # The backend does the lookups and saves: the real pipeline, or fakes for --demo.
+        if demo:
+            from . import demo as demo_backend
+            self.backend = demo_backend
+        else:
+            self.backend = pipeline
+        self.title("Whitepages Resident Lookup" + ("  [DEMO: fake data, no API calls, nothing saved]"
+                                                   if demo else ""))
         self.scale = scale = self.winfo_fpixels("1i") / 96  # 1.0 at 100% display scaling, 2.0 at 200%
         self.geometry(f"{int(820 * scale)}x{int(600 * scale)}")
         self.minsize(int(700 * scale), int(480 * scale))
@@ -60,6 +70,10 @@ class App(tk.Tk):
         notebook.add(CsvTab(notebook, self), text="  Use CSV  ")
 
         self.after(100, self._drain_ui_queue)
+
+    def settings(self) -> Settings:
+        """Read .env fresh each time, so fixing it doesn't need a restart. Demo mode needs no .env."""
+        return self.backend.SETTINGS if self.demo else load_settings()
 
     def on_ui_thread(self, fn: Callable[[], None]) -> None:
         """Schedule fn on the Tk thread (safe to call from a worker thread)."""
@@ -152,7 +166,7 @@ class SingleRunTab(ttk.Frame):
         self.lookup_button.state(["disabled"])
         self.status.config(text=f"Looking up {address.one_line()} ...")
         self.app.run_in_background(
-            lambda: pipeline.lookup_address(load_settings(), address),
+            lambda: self.app.backend.lookup_address(self.app.settings(), address),
             on_done=lambda residents: self._show_results(address, residents),
             on_error=self._lookup_failed,
         )
@@ -181,7 +195,7 @@ class SingleRunTab(ttk.Frame):
         self.save_button.state(["disabled"])
         self.status.config(text="Saving ...")
         self.app.run_in_background(
-            lambda: pipeline.save_lookup(load_settings(), address, residents),
+            lambda: self.app.backend.save_lookup(self.app.settings(), address, residents),
             on_done=lambda _r: self._saved(len(residents)),
             on_error=self._save_failed,
         )
@@ -299,7 +313,11 @@ class CsvTab(ttk.Frame):
         self.progress.configure(maximum=len(addresses), value=0)
         self.progress_label.config(text=f"0 of {len(addresses)} done")
         self._clear_log()
-        self._write_log(f"Starting {len(addresses)} address(es) from {Path(self.path_var.get()).name}")
+        # Read everything the worker needs now: Tk widgets/variables must only be touched
+        # from the main thread.
+        path = self.path_var.get()
+        settings = self.app.settings()
+        self._write_log(f"Starting {len(addresses)} address(es) from {Path(path).name}")
 
         totals = {"residents": 0, "failed": 0}
 
@@ -312,8 +330,8 @@ class CsvTab(ttk.Frame):
             self.app.on_ui_thread(lambda: self._progress(done, total, line))
 
         self.app.run_in_background(
-            lambda: pipeline.run_batch(load_settings(), self.path_var.get(), addresses,
-                                       on_progress=on_progress, should_stop=self._stop.is_set),
+            lambda: self.app.backend.run_batch(settings, path, addresses,
+                                               on_progress=on_progress, should_stop=self._stop.is_set),
             on_done=lambda _r: self._finished(f"Done. {totals['residents']} resident(s) saved"
                                               + (f"; {totals['failed']} address(es) failed." if totals["failed"]
                                                  else ".")),
@@ -375,9 +393,13 @@ def fill_resident_table(table: ttk.Treeview, residents: list[Resident]) -> None:
                                         r.cell_phone or "", r.business_phone or ""))
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="wp-scrape-ui", description="Open the resident lookup window.")
+    parser.add_argument("--demo", action="store_true",
+                        help="Try the window with fake data: no API calls, no database, no .env needed")
+    args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    App().mainloop()
+    App(demo=args.demo).mainloop()
     return 0
 
 

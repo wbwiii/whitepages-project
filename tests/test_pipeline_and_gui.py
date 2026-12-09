@@ -78,7 +78,20 @@ def test_run_batch_stops_on_quota_error(fake_backend):
     assert fake_backend["status"] == "failed"
 
 
-def test_single_run_tab_looks_up_then_saves_only_when_asked(monkeypatch):
+@pytest.fixture
+def dialogs(monkeypatch):
+    """Make pop-ups non-blocking: confirmations say yes, errors/warnings are recorded
+    (so a test fails on them instead of hanging on an invisible dialog)."""
+    from whitepages_scraper import gui
+
+    shown = []
+    monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
+    monkeypatch.setattr(gui.messagebox, "showerror", lambda title, msg, **k: shown.append((title, msg)))
+    monkeypatch.setattr(gui.messagebox, "showwarning", lambda title, msg, **k: shown.append((title, msg)))
+    return shown
+
+
+def test_single_run_tab_looks_up_then_saves_only_when_asked(monkeypatch, dialogs):
     tk = pytest.importorskip("tkinter")
     from whitepages_scraper import gui
 
@@ -117,5 +130,35 @@ def test_single_run_tab_looks_up_then_saves_only_when_asked(monkeypatch):
         pump(lambda: saved and tab.save_bar.winfo_manager() == "")
         (address, residents), = saved
         assert address.state == "IL" and residents == [JANE]
+    finally:
+        app.destroy()
+
+
+def test_demo_mode_runs_csv_tab_without_api_or_database(monkeypatch, dialogs):
+    tk = pytest.importorskip("tkinter")
+    import types
+
+    from whitepages_scraper import demo, gui
+
+    monkeypatch.setattr(demo, "time", types.SimpleNamespace(sleep=lambda s: None))
+    try:
+        app = gui.App(demo=True)
+    except tk.TclError:
+        pytest.skip("no display available")
+    app.withdraw()
+    try:
+        assert "DEMO" in app.title()
+        tab = app.nametowidget(app.winfo_children()[0].tabs()[1])
+        tab._addresses = ADDRS
+        tab.path_var.set("sample.csv")
+        tab._run()
+        import time
+        end = time.monotonic() + 5
+        while "Done." not in tab.progress_label.cget("text") and time.monotonic() < end:
+            app.update()
+            time.sleep(0.02)
+        assert dialogs == [], dialogs
+        assert "Done." in tab.progress_label.cget("text")
+        assert tab.progress.cget("value") == len(ADDRS)
     finally:
         app.destroy()

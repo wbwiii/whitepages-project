@@ -28,7 +28,10 @@ wp-scrape init-db        # creates tables from sql/schema.sql
 
 ```powershell
 wp-scrape-ui        # or: wp-scrape ui
+wp-scrape-ui --demo # try it with fake data: no API calls, no database, no .env needed
 ```
+
+In demo mode, `examples\sample_addresses.csv` is a ready-made file for the *Use CSV* tab.
 
 - **Single run**: type one address and press Look up. The residents are shown, and you're
   asked whether to save them. Nothing is written to the database unless you click

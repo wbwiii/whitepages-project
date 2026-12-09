@@ -60,7 +60,7 @@ def cmd_probe(args: argparse.Namespace) -> int:
 def cmd_ui(args: argparse.Namespace) -> int:
     from .gui import App  # imported here so the CLI never needs Tk unless asked
 
-    App().mainloop()
+    App(demo=args.demo).mainloop()
     return 0
 
 
@@ -170,6 +170,8 @@ def main(argv: list[str] | None = None) -> int:
     p_probe.set_defaults(func=cmd_probe)
 
     p_ui = sub.add_parser("ui", help="Open the desktop window (same as the wp-scrape-ui command)")
+    p_ui.add_argument("--demo", action="store_true",
+                      help="Fake data: no API calls, no database, no .env needed")
     p_ui.set_defaults(func=cmd_ui)
 
     args = parser.parse_args(argv)
